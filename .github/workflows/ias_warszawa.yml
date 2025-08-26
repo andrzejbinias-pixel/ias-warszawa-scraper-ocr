@@ -1,0 +1,36 @@
+name: IAS Warszawa scraper (OCR-ready)
+
+on:
+  schedule:
+    # 04:10 UTC ≈ 06:10 czasu PL latem
+    - cron: "10 4 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: System deps for OCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-pol poppler-utils libgl1 libglib2.0-0
+
+      - name: Install Python deps
+        run: |
+          pip install -r requirements.txt
+
+      - name: Run scraper
+        run: |
+          python scraper.py
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wyniki
+          path: outputs/

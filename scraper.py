@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import pandas as pd
 from dateparser import parse as parse_date
 
+# OCR fallback
 try:
     from pdf2image import convert_from_bytes
     import pytesseract
@@ -18,12 +19,13 @@ try:
 except Exception:
     OCR_AVAILABLE = False
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IAS-WA-scraper/2.0)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; IAS-WA-scraper/2.1)"}
 BASE = "https://www.mazowieckie.kas.gov.pl"
 OUTDIR = pathlib.Path("outputs")
 OUTDIR.mkdir(parents=True, exist_ok=True)
 US_PAGES_FILE = "us_pages.json"
 
+# --- Regexy ---
 NUM = r"([0-9][0-9\s\u00A0]*?(?:[,.][0-9]{1,2})?)"
 ZL = r"(?:zł|PLN)?"
 RE_SZAC = re.compile(r"(?:warto(?:ść)?\s*szacunkowa|cena\s*szacunkowa)\s*[:\-]?\s*"+NUM+r"\s*"+ZL, re.I)
@@ -32,7 +34,7 @@ RE_SPRZ = re.compile(r"(?:cena\s*sprzedaż(?:y)?|sprzedaż\s*z\s*wolnej\s*ręki\
 RE_WADIUM = re.compile(r"(?:wadium|depozyt)\s*[:\-]?\s*"+NUM+r"\s*"+ZL, re.I)
 
 RE_MARKA = re.compile(
-    r"(?:samoch[óo]d|pojazd|marka|model)[^\n]{0,10}.*?(?=(?:cena|warto(?:ść)?\s*szac|nr\s*rej|vin|termin|godzina|data|\Z))",
+    r"(?:samoch[óo]d|pojazd|marka|model)[^\n]{0,20}.*?(?=(?:cena|warto(?:ść)?\s*szac|nr\s*rej|vin|termin|godzina|data|\Z))",
     re.I | re.S
 )
 RE_NRREJ = re.compile(r"nr\s*rej\.?\s*([A-Z0-9\s\-]+)", re.I)
@@ -53,22 +55,52 @@ def get_html(url):
     r.raise_for_status()
     return r.text
 
-def find_pdf_links(html):
+def abs_url(href: str):
+    if href.startswith("http"):
+        return href
+    if href.startswith("/"):
+        return BASE + href
+    return href
+
+def find_links_on_listing(html):
+    """
+    Z listingu zbieramy:
+    - bezpośrednie linki do PDF,
+    - linki do stron artykułów/ogłoszeń, które zawierają PDF-y (Liferay Asset Publisher).
+    """
     soup = BeautifulSoup(html, "html.parser")
-    links = []
+    pdfs, articles = [], []
     for a in soup.select("a[href]"):
-        href = a.get("href")
-        if not href:
+        href = a.get("href") or ""
+        if not href: 
             continue
-        if "document_library" in href or href.lower().endswith(".pdf"):
-            if href.startswith("/"):
-                href = BASE + href
-            links.append(href)
-    seen = set(); out = []
-    for h in links:
-        if h not in seen:
-            seen.add(h); out.append(h)
-    return out
+        href = abs_url(href)
+        low = href.lower()
+        if "document_library" in low or low.endswith(".pdf"):
+            pdfs.append(href)
+        elif "/-/" in href or "ogloszenia" in low or "obwieszczenia" in low:
+            if not low.endswith((".jpg", ".png", ".doc", ".docx", ".xls", ".xlsx")):
+                articles.append(href)
+    pdfs = list(dict.fromkeys(pdfs))
+    articles = list(dict.fromkeys(articles))
+    return pdfs, articles
+
+def find_pdfs_on_article(url):
+    try:
+        html = get_html(url)
+    except Exception:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    pdfs = []
+    for a in soup.select("a[href]"):
+        href = a.get("href") or ""
+        if not href: 
+            continue
+        href = abs_url(href)
+        low = href.lower()
+        if "document_library" in low or low.endswith(".pdf"):
+            pdfs.append(href)
+    return list(dict.fromkeys(pdfs))
 
 def fetch_pdf_bytes(url):
     r = requests.get(url, headers=HEADERS, timeout=90)
@@ -76,25 +108,23 @@ def fetch_pdf_bytes(url):
     return r.content
 
 def pdf_to_text(pdf_bytes):
-    # Try text-first
     try:
-        pages = []
+        text_pages = []
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            for p in pdf.pages:
-                pages.append(p.extract_text() or "")
-        text = "\n".join(pages).strip()
+            for page in pdf.pages:
+                text_pages.append(page.extract_text() or "")
+        text = "\n".join(text_pages).strip()
         if text and len(text) > 40:
             return text
     except Exception:
         pass
-    # OCR fallback
     if OCR_AVAILABLE:
         try:
             images = convert_from_bytes(pdf_bytes, dpi=300)
-            texts = []
+            txts = []
             for img in images:
-                texts.append(pytesseract.image_to_string(img, lang="pol"))
-            return "\n".join(texts).strip()
+                txts.append(pytesseract.image_to_string(img, lang="pol"))
+            return "\n".join(txts).strip()
         except Exception as e:
             print(f"[WARN] OCR failed: {e}")
     return ""
@@ -146,9 +176,9 @@ def parse_item_block(block_text):
     msprz = RE_SPRZ.search(block_text)
     mwad = RE_WADIUM.search(block_text)
     out["Wartość szacunkowa (PLN)"] = cleanup_number(msz.group(1)) if msz else None
-    out["Cena wywoławcza (PLN)"] = cleanup_number(mwyw.group(1)) if mwyw else None
-    out["Cena sprzedaży (PLN)"] = cleanup_number(msprz.group(1)) if msprz else None
-    out["Wadium (PLN)"] = cleanup_number(mwad.group(1)) if mwad else None
+    out["Cena wywoławcza (PLN)"]    = cleanup_number(mwyw.group(1)) if mwyw else None
+    out["Cena sprzedaży (PLN)"]     = cleanup_number(msprz.group(1)) if msprz else None
+    out["Wadium (PLN)"]             = cleanup_number(mwad.group(1)) if mwad else None
 
     mterm = RE_TERMIN.search(block_text)
     if mterm:
@@ -164,12 +194,21 @@ def is_vehicle_related(text):
 def scrape_us(name, url):
     print(f"[INFO] {name} -> {url}")
     try:
-        html = get_html(url)
+        listing_html = get_html(url)
     except Exception as e:
         print(f"[WARN] HTML error: {e}")
         return []
 
-    pdf_links = find_pdf_links(html)
+    direct_pdfs, article_links = find_links_on_listing(listing_html)
+    for art in article_links:
+        try:
+            direct_pdfs.extend(find_pdfs_on_article(art))
+            time.sleep(0.4)
+        except Exception:
+            pass
+
+    pdf_links = list(dict.fromkeys(direct_pdfs))
+
     rows = []
     for pdf_url in pdf_links:
         try:

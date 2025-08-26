@@ -3,7 +3,7 @@ beautifulsoup4
 pdfplumber
 pandas
 openpyxl
-python-dateparser
+dateparser
 pillow
 pytesseract
 pdf2image

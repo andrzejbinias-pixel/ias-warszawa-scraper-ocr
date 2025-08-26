@@ -1,0 +1,9 @@
+requests
+beautifulsoup4
+pdfplumber
+pandas
+openpyxl
+python-dateparser
+pillow
+pytesseract
+pdf2image
